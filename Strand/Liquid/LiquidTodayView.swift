@@ -3,7 +3,7 @@
 //
 //  This is the FULL Today, re-created faithfully from the locked mockup
 //  (scratchpad/liquid-metal-home.html): sky title + record/add/battery controls,
-//  the three scores as liquid vessels with a card-level source badge, the live heart-rate
+//  the three scores as progress rings with a card-level source badge, the live heart-rate
 //  thread, the five "your cards" as liquid chips, a greeting + readiness pills,
 //  Synthesis, Recovery Vitals, a Key Metrics grid (incl. steps), Last Workouts
 //  and Data Sources. Every value binds to the SAME real data the classic
@@ -369,6 +369,7 @@ struct LiquidTodayView: View {
                         case .hero:
                             heroCard
                             if chargeLegacyRRGap { ChargeLegacyRRGapNote() }
+                            if selectedDayOffset == 0 { dailyHealth }
                         case .liveSession: if liveSessionsBeta { liveSessionStartRow }
                         case .synthesis: synthesisSection
                         case .keyMetrics: keyMetricsSection
@@ -695,45 +696,213 @@ struct LiquidTodayView: View {
         .accessibilityLabel("Start a live session. Beta. Silent strap coaching against today's Charge.")
     }
 
+    private enum Ring: Equatable { case sleep, recovery, strain }
+    @State private var expandedRing: Ring?
+    @State private var monitor: [BodyVitalReading] = []
+    @State private var sleepDay: String?
+    @State private var sleepNeed: Double?
+    @State private var consistency: Double?
+    @State private var scoredNight: DailyMetric?
+    @State private var scoredSleep: Double?
+    @State private var zoneSeconds: [Double] = []
+    @State private var zoneDay = ""
+    @State private var showWalks = false
+    private struct SelectedWorkout: Identifiable {
+        let id = UUID()
+        let row: WorkoutRow
+    }
+    @State private var selectedWorkout: SelectedWorkout?
+
+    private func toggle(_ ring: Ring) {
+        expandedRing = expandedRing == ring ? nil : ring
+    }
+
+    private var recoveryTint: Color {
+        guard let score = chargeDisplay.pct else { return StrandPalette.textTertiary }
+        switch RecoveryScorer.band(score) {
+        case "red": return StrandPalette.recovery000
+        case "yellow": return StrandPalette.recovery055
+        default: return StrandPalette.recovery100
+        }
+    }
+
     private var heroCard: some View {
-        HStack(alignment: .top, spacing: 4) {
-            // #543 carry: an unscored today shows the last scored night's REAL Charge (labelled as prior by
-            // the state pill) rather than an empty vessel, matching the classic Today, the widget/watch/Live
-            // Activity (`Repository.widgetAnchor`) and Android. Effort deliberately does NOT carry — it is
-            // today's own accumulation, so yesterday's number would be a false statement, not a stale one.
-            HeroScoreCell(label: String(localized: "Charge"), score: chargeDisplay.pct,
-                          tint: chargeDisplay.pct.map { StrandPalette.recoveryColor($0) } ?? StrandPalette.chargeColor,
-                          animated: dataLoaded, onGuide: { guideSection = .charge },
-                          detailRoute: .metric(HeroRingMetric.charge))
-            // #45: the hero Effort must honour the user's Effort scale like every other Effort read-out.
-            // Show the value on the chosen scale (0–100 or WHOOP 0–21) with the matching vessel max, and
-            // one decimal on the compressed 0–21 axis to match the app-wide `effortDisplay` convention
-            // (12.6, not a rounded "13"); the 0–100 hero stays a whole number as before.
-            HeroScoreCell(label: String(localized: "Effort"),
-                          score: effortStrain(displayDay).map { UnitFormatter.effortValue($0, scale: effortScale) },
-                          tint: StrandPalette.effortColor, animated: dataLoaded,
-                          onGuide: { guideSection = .effort },
-                          maxValue: effortScale == .whoop ? 21 : 100,
-                          decimals: effortScale == .whoop ? 1 : 0,
-                          detailRoute: .metric(HeroRingMetric.effort))
-            HeroScoreCell(label: String(localized: "Rest"), score: restScore, tint: StrandPalette.restColor,
-                          animated: dataLoaded, onGuide: { guideSection = .rest },
-                          detailRoute: .metric(HeroRingMetric.rest))
-                .overlay(alignment: .top) {
-                    if let sourceLabel = heroSourceLabel {
-                        SourceBadge("\(sourceLabel)", tint: StrandPalette.textSecondary)
-                            // Match the badge's trailing edge to the Rest vessel and centre it on the card border.
-                            .fixedSize()
-                            .frame(width: HeroScoreCell.vesselDiameter, alignment: .trailing)
-                            .offset(y: -(NoopMetrics.space4 + NoopMetrics.sourceBadgeHeight / 2))
-                            .allowsHitTesting(false)
-                            .accessibilityLabel(Text("Source: \(sourceLabel)"))
-                    }
-                }
+        VStack(spacing: NoopMetrics.space3) {
+            HStack(alignment: .top, spacing: NoopMetrics.space1) {
+                HeroScoreCell(label: String(localized: "Sleep"), score: restScore,
+                              tint: StrandPalette.restLine, animated: dataLoaded && !poseStill,
+                              onGuide: { guideSection = .rest }, onOpen: { toggle(.sleep) }, percent: true)
+                HeroScoreCell(label: String(localized: "Recovery"), score: chargeDisplay.pct,
+                              tint: recoveryTint, animated: dataLoaded && !poseStill,
+                              onGuide: { guideSection = .charge }, onOpen: { toggle(.recovery) }, percent: true)
+                HeroScoreCell(label: String(localized: "Strain"),
+                              score: effortStrain(displayDay).map { UnitFormatter.effortValue($0, scale: effortScale) },
+                              tint: StrandPalette.effortColor, animated: dataLoaded && !poseStill,
+                              onGuide: { guideSection = .effort }, onOpen: { toggle(.strain) },
+                              maxValue: effortScale == .whoop ? 21 : 100,
+                              decimals: effortScale == .whoop ? 1 : 0)
+            }
+            if let source = heroSourceLabel {
+                SourceBadge("\(source)", tint: StrandPalette.textSecondary)
+                    .accessibilityLabel(Text("Source: \(source)"))
+            }
+            if let expandedRing {
+                Divider()
+                ringDetails(expandedRing)
+            }
         }
         .padding(.vertical, NoopMetrics.space4)
         .padding(.horizontal, NoopMetrics.space3)
         .background(NoopPanelSurface(cornerRadius: 26, elevated: true, surfaceOpacity: cardOpacity))
+        .onChange(of: selectedDayKey) { _ in
+            expandedRing = nil
+            showWalks = false
+        }
+    }
+
+    private func reading(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
+            Spacer()
+            Text(value).font(StrandFont.number(15)).foregroundStyle(StrandPalette.textPrimary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func dashboardLink(_ title: String, _ value: String, _ route: TabRoute) -> some View {
+        NavigationLink(value: route) {
+            HStack {
+                reading(title, value)
+                Image(systemName: "chevron.right").font(StrandFont.caption)
+                    .foregroundStyle(StrandPalette.textTertiary)
+            }
+            .padding(.vertical, NoopMetrics.space2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(LiquidPressStyle())
+    }
+
+    @ViewBuilder
+    private func ringDetails(_ ring: Ring) -> some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.gap) {
+            switch ring {
+            case .sleep:
+                sleepFactors
+                dashboardLink(String(localized: "Sleep trend"), "", .metric(HeroRingMetric.rest))
+            case .recovery:
+                Text(chargeDisplay.stateLabel).font(StrandFont.subhead)
+                if let row = scoredNight, let baselines = repo.chargeBaselines,
+                   let result = ChargeBreakdownWiring.breakdown(baselines: baselines, row: row,
+                                                               sleepPerfPercent: scoredSleep) {
+                    ChargeBreakdownSection(drivers: result.drivers, confidence: result.confidence,
+                                           skinTempRel: RecoveryScorer.skinTempRelative(deviationC: row.skinTempDevC))
+                } else {
+                    Text("A scored night and personal baselines are needed for the breakdown.")
+                        .font(StrandFont.caption)
+                }
+                dashboardLink(String(localized: "Recovery trend"), "", .metric(HeroRingMetric.charge))
+            case .strain:
+                Text("Heart rate zones").font(StrandFont.subhead)
+                if zoneDay == selectedDayKey && zoneSeconds.count == 5 {
+                    ForEach(0..<5, id: \.self) { index in
+                        reading(String(localized: "Zone \(index + 1)"),
+                                unitText(zoneSeconds[index] / 60, "min", decimals: 1))
+                    }
+                } else {
+                    Text("No zone data for this day.").font(StrandFont.caption)
+                }
+                Text("These are your profile zones. Strain uses heart rate reserve, duration and intensity. Steps or active energy can set a minimum.")
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
+                dashboardLink(String(localized: "Strain trend"), "", .metric(HeroRingMetric.effort))
+            }
+        }
+    }
+
+    private typealias Rest = AnalyticsEngine.Rest
+
+    @ViewBuilder
+    private var sleepFactors: some View {
+        if let day = displayDay, day.day == sleepDay, day.day == selectedDayKey,
+           let score = restScore, let total = day.totalSleepMin, total > 0,
+           let efficiency = day.efficiency, let deep = day.deepMin, let rem = day.remMin,
+           let need = sleepNeed, need > 0, let consistency,
+           let check = AnalyticsEngine.Rest.composite(daily: day, needHours: need / 60, consistency: consistency),
+           abs(check - score) < 0.01 {
+            let depth = Rest.deepFloorFactor + (1 - Rest.deepFloorFactor) * min(1, max(0, deep / total / Rest.deepShareTarget))
+            let restorative = min(1, (deep + rem) / total / Rest.restorativeTarget) * depth
+            Text("Points earned").font(StrandFont.subhead)
+            points(String(localized: "Duration"), total / need, Rest.wDuration)
+            points(String(localized: "Efficiency"), efficiency, Rest.wEfficiency)
+            points(String(localized: "Deep + REM"), restorative, Rest.wRestorative)
+            points(String(localized: "Consistency"), consistency, Rest.wConsistency)
+        } else {
+            if let sleepDay { Text(sleepDay).font(StrandFont.caption) }
+            Text("A matching set of sleep inputs is unavailable.").font(StrandFont.subhead)
+            Text("NOOP weights duration 50%, efficiency 20%, deep and REM sleep 20%, and consistency 10%.")
+                .font(StrandFont.caption)
+        }
+    }
+
+    private func points(_ title: String, _ fraction: Double, _ weight: Double) -> some View {
+        let earned = min(1, max(0, fraction)) * weight * 100
+        return reading(title, String(format: "%.1f / %.0f", locale: AppLanguage.activeLocale, earned, weight * 100))
+    }
+
+    private var dailyHealth: some View {
+        let available = monitor.filter { $0.day == selectedDayKey && $0.value != nil }
+        let checked = available.filter { $0.caveat == nil && $0.banding.band != .noData }
+        let inside = checked.filter { $0.banding.band == .inRange }.count
+        return VStack(spacing: NoopMetrics.space3) {
+            card {
+                DisclosureGroup {
+                    ForEach(monitor) { item in
+                        let current = item.day == selectedDayKey
+                        VStack(alignment: .leading, spacing: NoopMetrics.space1) {
+                            reading(item.label, current ? (item.formattedValue ?? "—") : "—")
+                            if current {
+                                Text(item.stateCaption).font(StrandFont.caption).foregroundStyle(item.accent)
+                            } else {
+                                Text("No reading today").font(StrandFont.caption)
+                                    .foregroundStyle(StrandPalette.textSecondary)
+                            }
+                        }
+                        .padding(.vertical, NoopMetrics.space2)
+                    }
+                    dashboardLink(String(localized: "All health metrics"), "", .health)
+                } label: {
+                    VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+                        Text("HEALTH MONITOR").font(StrandFont.overline)
+                        if checked.isEmpty {
+                            Text("No comparable readings yet").font(StrandFont.subhead)
+                        } else {
+                            Text("\(inside) of \(checked.count) in range")
+                                .font(StrandFont.subhead)
+                                .foregroundStyle(inside == checked.count ? StrandPalette.statusPositive : StrandPalette.statusWarning)
+                        }
+                        Text("\(available.count) of 5 readings today").font(StrandFont.caption)
+                            .foregroundStyle(StrandPalette.textSecondary)
+                    }
+                }
+            }
+            card {
+                VStack(alignment: .leading, spacing: NoopMetrics.space1) {
+                    Text("HEALTHSPAN").font(StrandFont.overline)
+                    dashboardLink(String(localized: "Latest fitness age"),
+                                  fitnessAge.map { "\(fitnessAgeBoundSymbol($0))" + unitText($0, "", decimals: 1) } ?? "—",
+                                  .metric("fitness_age"))
+                }
+            }
+        }
+        .task(id: "\(repo.refreshSeq)-\(selectedDayKey)-\(skinTempDisplayRaw)-\(temperatureUnit)") {
+            let key = selectedDayKey
+            let flags = await repo.exploreSeries(key: "hrv_rr_overcount", source: "my-whoop", days: 14)
+            guard !Task.isCancelled, key == selectedDayKey else { return }
+            monitor = BodyVitalSigns.readings(
+                sourceRows: repo.vitalMetricRows, temperatureUnit: temperatureUnit,
+                hrvOverCountByDay: Dictionary(flags.map { ($0.day, $0.value) }, uniquingKeysWith: { a, _ in a }),
+                skinTempPreferred: SkinTempDisplay.Kind(rawValue: skinTempDisplayRaw) ?? .absolute
+            ).filter { ["hrv", "rhr", "resp", "spo2", "skin"].contains($0.key) }
+        }
     }
 
     // MARK: - Heart rate
@@ -1536,41 +1705,75 @@ struct LiquidTodayView: View {
         }
     }
 
-    // MARK: - Last workouts
+    // MARK: - Daily activities
 
-    private var lastWorkoutsSection: some View {
-        VStack(spacing: 8) {
-            sectionHead("LAST WORKOUTS", trailing: "\(workouts.count) total")
-            if let w = workouts.first {
-                NavigationLink(value: TabRoute.workouts) { workoutCard(w) }
-                    .buttonStyle(LiquidPressStyle())
-            } else {
-                card {
-                    Text("No workouts yet")
-                        .font(StrandFont.subhead)
-                        .foregroundStyle(StrandPalette.textTertiary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-        }
+    private func isWalk(_ workout: WorkoutRow) -> Bool {
+        ["walk", "walking"].contains(WorkoutSource.displaySport(workout.sport).lowercased())
     }
 
-    private func workoutCard(_ w: WorkoutRow) -> some View {
-        card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(WorkoutSource.displaySport(w.sport)).font(StrandFont.number(15))
-                            .foregroundStyle(StrandPalette.textPrimary)
-                        Text(workoutSub(w)).font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
-                    }
-                    Spacer()
-                    (Text(effortText(w.strain)).font(StrandFont.number(15))
-                        + Text(" EFFORT").font(StrandFont.overlineScaled(9)))
-                        .foregroundStyle(StrandPalette.textPrimary)
-                }
-                LiquidTube(frac: (w.strain ?? 0) / 100, tint: StrandPalette.effortColor, height: 12, animated: false)
+    private var lastWorkoutsSection: some View {
+        let walks = workouts.filter { isWalk($0) }.count
+        let visible = showWalks ? workouts : workouts.filter { !isWalk($0) }
+        return VStack(spacing: NoopMetrics.space3) {
+            if selectedDayOffset == 0 {
+                sectionHead("TODAY’S ACTIVITIES")
+            } else {
+                sectionHead("ACTIVITIES", trailing: selectedDayKey)
             }
+            card {
+                VStack(spacing: NoopMetrics.space2) {
+                    if (displayDay?.totalSleepMin ?? 0) > 0 {
+                        dashboardLink(String(localized: "Sleep"), sleepText, .sleep)
+                    } else if workouts.isEmpty {
+                        Text("No activities logged").font(StrandFont.subhead)
+                    }
+                    ForEach(visible.indices, id: \.self) { index in
+                        let workout = visible[index]
+                        Divider()
+                        Button {
+                            selectedWorkout = SelectedWorkout(row: workout)
+                        } label: {
+                            VStack(alignment: .leading, spacing: NoopMetrics.space1) {
+                                reading(WorkoutSource.displaySport(workout.sport),
+                                        Date(timeIntervalSince1970: Double(workout.startTs))
+                                            .formatted(date: .omitted, time: .shortened))
+                                Text(workoutSub(workout)).font(StrandFont.caption)
+                                    .foregroundStyle(StrandPalette.textSecondary)
+                            }
+                            .padding(.vertical, NoopMetrics.space2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(LiquidPressStyle())
+                    }
+                    if walks > 0 {
+                        Button {
+                            showWalks.toggle()
+                        } label: {
+                            if showWalks {
+                                Text("Hide walking")
+                            } else {
+                                Text("Show walking (\(walks))")
+                            }
+                        }
+                        .font(StrandFont.subhead)
+                    }
+                    dashboardLink(String(localized: "All workouts"), "", .workouts)
+                }
+            }
+            card {
+                dashboardLink(String(localized: "Daily steps"), stepsText,
+                              .metricSourced(key: stepsDetailKey, source: stepsDetailSource))
+            }
+        }
+        .sheet(item: $selectedWorkout) { target in
+            NavigationStack {
+                WorkoutDetailView(row: target.row).environmentObject(repo)
+            }
+            #if os(iOS)
+            .presentationDetents([.large])
+            #else
+            .frame(width: 620, height: 720)
+            #endif
         }
     }
 
@@ -1638,6 +1841,7 @@ struct LiquidTodayView: View {
         }
         // Resolve the O(days) lookups ONCE here (not on every body re-render): the selected day and the
         // readiness verdict. Both scan repo.days (up to 599 rows); doing it per-render was the stutter.
+        let loadDay = selectedDayKey
         let day = resolveDisplayDay()
         cachedDisplayDay = day
         await reloadRRUnitPolicy()
@@ -1689,15 +1893,22 @@ struct LiquidTodayView: View {
         // pass uses, so the live number matches what the engine will eventually persist. Below
         // `StrainScorer.minReadings` the scorer returns nil and the read-outs fall back to the stored row
         // — never a fabricated value. A navigated past day clears it.
+        // An EXPLICIT limit, not the 8000 default: that default is chart-sized, and this read is
+        // whole-window. `hrSamples` is `ORDER BY ts ASC LIMIT`, so truncation drops the NEWEST rows —
+        // at the ~18k HR rows a real day banks, the default covered roughly the first ten hours and the
+        // live score silently stopped climbing after that. It failed safe (`effectiveEffort` takes the
+        // max, so the stored row simply won) which is why it went unnoticed. 200_000 is what every
+        // other whole-window HR consumer already passes.
+        let dayHr = await repo.hrSamples(from: from, to: to, limit: 200_000)
+        let zones = profile.hrZoneSet
+        let seconds = await Task.detached(priority: .utility) {
+            HRZones.timeInZone(dayHr, zoneSet: zones).seconds
+        }.value
+        guard !Task.isCancelled, selectedDayKey == loadDay else { return }
+        zoneSeconds = dayHr.isEmpty ? [] : seconds
+        zoneDay = loadDay
         let liveStrainLocal: Double?
         if selectedDayOffset == 0 {
-            // An EXPLICIT limit, not the 8000 default: that default is chart-sized, and this read is
-            // whole-window. `hrSamples` is `ORDER BY ts ASC LIMIT`, so truncation drops the NEWEST rows —
-            // at the ~18k HR rows a real day banks, the default covered roughly the first ten hours and the
-            // live score silently stopped climbing after that. It failed safe (`effectiveEffort` takes the
-            // max, so the stored row simply won) which is why it went unnoticed. 200_000 is what every
-            // other whole-window HR consumer already passes.
-            let todayHr = await repo.hrSamples(from: from, to: to, limit: 200_000)
             // #2460: the manual HR-max override, then Tanaka, exactly as AnalyticsEngine resolves it
             // for the STORED day. These two numbers meet in `effectiveEffort`, which takes the larger,
             // so a live value on the formula's yardstick outvoted an override set because the real
@@ -1709,7 +1920,7 @@ struct LiquidTodayView: View {
             // Fingerprinting and scoring a full day's HR samples is pure work. Keep it off the
             // main actor so a Repository refresh cannot block an in-progress scroll.
             liveStrainLocal = await Task.detached(priority: .utility) {
-                StrainScorer.strain(todayHr, maxHR: maxHR, restingHR: restHR,
+                StrainScorer.strain(dayHr, maxHR: maxHR, restingHR: restHR,
                                     method: method, sex: sex)
             }.value
         } else {
@@ -1717,6 +1928,8 @@ struct LiquidTodayView: View {
         }
         liveTodayStrain = liveStrainLocal
 
+        async let needs = repo.exploreSeries(key: "sleep_need_min", source: "my-whoop")
+        async let regularity = repo.exploreSeries(key: "sleep_consistency", source: "my-whoop")
         async let restA = repo.exploreSeries(key: "sleep_performance", source: "my-whoop")
         async let stressA = repo.series(key: "stress", source: "my-whoop")
         async let fitA = repo.exploreSeries(key: "fitness_age", source: "my-whoop")
@@ -1742,6 +1955,7 @@ struct LiquidTodayView: View {
                                                     from: sourceDayKey, to: sourceDayKey)
 
         let restSeries = await restA
+        guard !Task.isCancelled, loadDay == selectedDayKey else { return }
         let stepsSeries = await stepsA
         let restByDay = Dictionary(restSeries.map { ($0.day, $0.value) }, uniquingKeysWith: { _, last in last })
         // Selected day's Rest; tail fallback only at offset 0 (a past day with no row shows nothing) AND
@@ -1753,6 +1967,13 @@ struct LiquidTodayView: View {
             todayValue: restByDay[selectedDayKey], lastDay: restSeries.last?.day,
             lastValue: restSeries.last?.value, isTodaySelected: selectedDayOffset == 0,
             todayKey: selectedDayKey)
+        let (needSeries, consistencySeries) = await (needs, regularity)
+        guard !Task.isCancelled, loadDay == selectedDayKey else { return }
+        sleepDay = restScore == nil ? nil : (restByDay[loadDay] == nil ? restSeries.last?.day : loadDay)
+        sleepNeed = needSeries.last { $0.day == loadDay }?.value
+        consistency = consistencySeries.last { $0.day == loadDay }.map { $0.value / 100 }
+        scoredNight = day?.recovery == nil ? priorScored : day
+        scoredSleep = scoredNight.flatMap { restByDay[$0.day] }
         // StressModel loops the full history to build its baseline — run it OFF the main actor so a big
         // history doesn't stutter the UI. Snapshot the inputs (value types) into the detached task.
         let storedStress = await stressA
@@ -1837,7 +2058,9 @@ struct LiquidTodayView: View {
         let hrBuckets = await hrA
         hrValues = hrBuckets.map { $0.bpm }
         hrSegments = hrGapSegments(bucketTs: hrBuckets.map { $0.ts }, bucketSeconds: 300)
-        workouts = (await wkA).filter { $0.startTs >= from && $0.startTs < to }
+        let rowsForActivities = await wkA
+        guard !Task.isCancelled, loadDay == selectedDayKey else { return }
+        workouts = rowsForActivities.filter { $0.startTs >= from && $0.startTs < toExclusive }
 
         let (chargeSource, effortSource, restSource) = await (chargeSourceA, effortSourceA, restSourceA)
         let sourceResolutions = [
@@ -2221,70 +2444,55 @@ private struct LiquidWordmark: View {
     }
 }
 
-// MARK: - Hero score cell (count-up number over a filling vessel, tap-to-splash)
+// MARK: - Hero score cell
 
-/// One of the three hero scores (Charge / Effort / Rest). The vessel fills from empty and the number
-/// COUNTS UP to the value when data lands; tapping the gauge itself splashes (the number is
-/// hit-transparent so the tap reaches the vessel). The label row taps through to the scoring guide.
 private struct HeroScoreCell: View {
-    static let vesselDiameter: CGFloat = 96
-
     let label: String
-    let score: Double?            // on whatever scale the caller passes (nil = no data yet)
+    let score: Double?
     let tint: Color
     let animated: Bool
     let onGuide: () -> Void
-    // The scale `score` is already expressed on — 100 for Charge/Rest, or the user's chosen Effort scale
-    // max (100 or 21, #45) — so the vessel fill matches the displayed number.
+    let onOpen: () -> Void
+    var percent = false
     var maxValue: Double = 100
-    // Decimal places for the displayed number. 0 keeps the whole-number scores; the WHOOP 0–21 Effort
-    // scale passes 1 to match the app-wide one-decimal `effortDisplay` convention (#45).
     var decimals: Int = 0
-    /// Where the GAUGE taps through to, or nil to keep the ring inert (#1995).
-    ///
-    /// Same `TabRoute.metric(key)` the Recovery Vitals rows use, so a ring and the Key-Metrics tile for
-    /// the same score land on the identical dossier rather than diverging. The LABEL keeps its own job:
-    /// it opens the scoring guide, which is this screen's only route to that explainer.
-    var detailRoute: TabRoute? = nil
 
-    /// The gauge, linked when there is somewhere to go.
-    ///
-    /// Built here rather than inline so the linked and plain forms stay in one place and the body reads
-    /// as three stacked elements rather than a branch.
-    @ViewBuilder
     private var gaugeView: some View {
-        let gauge = LiquidScoreGauge(
-            score: score,
-            tint: tint,
-            diameter: Self.vesselDiameter,
-            animated: animated,
-            maxValue: maxValue,
-            decimals: decimals,
-            tapPassesThrough: detailRoute != nil
-        )
-        if let detailRoute {
-            NavigationLink(value: detailRoute) { gauge }
-                .buttonStyle(LiquidPressStyle())
-                // The ring is what shows the NUMBER, so its spoken label carries the number too. Without
-                // this a VoiceOver user hears only the metric name on the element displaying the value,
-                // while the label below it reads the score, which is backwards.
-                .accessibilityLabel(Text("\(label), \(spokenScore)"))
-                .accessibilityHint(Text("Opens the trend and readings"))
-        } else {
-            gauge
+        let progress = CGFloat(min(1, max(0, (score ?? 0) / maxValue)))
+        let width = NoopMetrics.space2
+        return Button(action: onOpen) {
+            ZStack {
+                Circle().strokeBorder(StrandPalette.textSecondary.opacity(0.18), lineWidth: width)
+                if progress > 0 {
+                    Circle().inset(by: width / 2).trim(from: 0, to: progress)
+                        .stroke(tint, style: StrokeStyle(lineWidth: width, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+                Text(score == nil ? "—" : spokenScore)
+                    .font(StrandFont.number(24)).foregroundStyle(StrandPalette.textPrimary)
+                    .lineLimit(1).minimumScaleFactor(0.55).padding(.horizontal, NoopMetrics.space3)
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: 96)
+            .contentShape(Circle())
+            .animation(animated ? .easeOut(duration: 0.35) : nil, value: progress)
         }
+        .buttonStyle(LiquidPressStyle())
+        .accessibilityLabel(Text("\(label), \(spokenScore)"))
+        .accessibilityHint(Text("Shows or hides the score breakdown"))
     }
 
     /// The score as VoiceOver should say it, matching the label row's own phrasing.
     private var spokenScore: String {
         guard let score else { return String(localized: "no data yet") }
-        return decimals > 0
+        let number = decimals > 0
             ? String(format: "%.\(decimals)f", locale: AppLanguage.activeLocale, score)
             : String(Int(score.rounded()))
+        return percent ? number + "%" : number
     }
 
     var body: some View {
-        VStack(spacing: 7) {
+        VStack(spacing: NoopMetrics.space2) {
             gaugeView
             Button(action: onGuide) {
                 HStack(spacing: 3) {
